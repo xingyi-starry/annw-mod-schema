@@ -34,7 +34,9 @@ pub use registry::{
     artifact_cache_path, artifact_candidate_urls, artifact_candidate_urls_with_policy, IndexFetch,
     RegistryClient,
 };
-pub use resolver::{resolve_install_plan, InstallationPlan, PlannedInstall, ResolverContext};
+pub use resolver::{
+    resolve_install_plan, resolve_install_plans, InstallationPlan, PlannedInstall, ResolverContext,
+};
 pub use signature::{verify_minisign, MinisignPublicKey};
 pub use version::{PackageVersion, RuntimeVersion, RuntimeVersionRange, VersionRange};
 

@@ -248,8 +248,37 @@ pub struct RuntimeRequirement {
 pub struct ModDependency {
     pub mod_id: ModId,
     pub version: VersionRange,
-    #[serde(default)]
+    /// Legacy schema-v1 field. Only false is accepted; all dependencies are required.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[schemars(schema_with = "required_dependency_flag_schema")]
     pub optional: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn required_dependency_flag_schema(
+    _: &mut schemars::gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::Boolean.into()),
+        enum_values: Some(vec![serde_json::Value::Bool(false)]),
+        ..Default::default()
+    }
+    .into()
+}
+
+impl ModDependency {
+    pub fn validate(&self) -> Result<()> {
+        if self.optional {
+            return Err(CoreError::new(
+                ErrorKind::InvalidDependency,
+                "optional dependencies are unsupported; dependencies must be explicit and required",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -323,6 +352,7 @@ impl ModManifest {
         validate_path_set(self.exclusive_directories.iter().map(String::as_str))?;
         let mut dependencies = HashSet::new();
         for dependency in &self.dependencies {
+            dependency.validate()?;
             if dependency.mod_id == meta.id {
                 return Err(CoreError::new(
                     ErrorKind::DuplicateEntry,

@@ -44,7 +44,7 @@ pub enum ErrorKind {
     MissingMod,
     MissingVersion,
     MissingDependency,
-    OptionalDependencyMissing,
+    InvalidDependency,
     DependencyConflict,
     DependencyCycle,
     ResolutionImpossible,

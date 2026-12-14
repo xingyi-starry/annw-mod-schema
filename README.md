@@ -11,6 +11,8 @@ cargo clippy --locked --all-targets -- -D warnings
 
 [annw-mod-manager](https://github.com/xingyi-starry/annw-mod-manager) 负责 Windows 桌面界面、发现、账本和事务部署。[annw-mod-meta](https://github.com/xingyi-starry/annw-mod-meta) 收录 CLI、Mod 元数据、配套 Skills 与作者/维护者文档；`annw-mod-tool schema export` 使用本库生成编辑器 Schema。
 
+依赖是明确的单向关系：安装 A 会补齐其声明的 B，安装 B 不会引入 A。支持将多个明确选择的版本统一解析；依赖不兼容和循环会阻止部署。旧清单中的 `optional: false` 可继续读取，新清单省略该字段，`optional: true` 不再有效。
+
 消费方固定 Git 提交并提交 Cargo.lock，不跟随浮动分支。模型或安全规则变更须同步检查 CLI、元数据 Schema 与客户端兼容性。
 
 Windows 本地构建使用 `cargo +stable-x86_64-pc-windows-msvc`，避免切换全局工具链；Linux 使用原生 Rust 工具链。

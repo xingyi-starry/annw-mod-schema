@@ -61,22 +61,48 @@ struct SearchState {
     requirements: BTreeMap<ModId, Vec<VersionRange>>,
 }
 
-/// Resolve a package and all non-optional dependencies. Optional dependencies
-/// are never selected implicitly. Once their package is selected by another
-/// path or supplied as installed, their ranges become active constraints.
+/// Resolve explicit, directed dependencies. Installing a dependency does not select its dependents.
 pub fn resolve_install_plan(
     context: &ResolverContext<'_>,
     mod_id: &str,
     exact_version: Option<&PackageVersion>,
 ) -> Result<InstallationPlan> {
-    let root: ModId = mod_id.parse()?;
+    resolve_requests(
+        context,
+        &[(mod_id.parse()?, exact_version.cloned())]
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Resolve every user-selected version together, sharing dependencies and one final constraint set.
+pub fn resolve_install_plans(
+    context: &ResolverContext<'_>,
+    requests: &BTreeMap<ModId, PackageVersion>,
+) -> Result<InstallationPlan> {
+    resolve_requests(
+        context,
+        &requests
+            .iter()
+            .map(|(id, version)| (id.clone(), Some(version.clone())))
+            .collect(),
+    )
+}
+
+fn resolve_requests(
+    context: &ResolverContext<'_>,
+    requests: &BTreeMap<ModId, Option<PackageVersion>>,
+) -> Result<InstallationPlan> {
+    let root = requests
+        .keys()
+        .next()
+        .cloned()
+        .ok_or_else(|| CoreError::new(ErrorKind::MissingMod, "select at least one mod"))?;
     let mut state = SearchState::default();
     let mut installed_so_far = BTreeMap::new();
     for (id, manifest) in &context.installed {
-        // An explicit target replaces only the requested installed root. With
-        // no exact request, an installed root stays fixed and cannot upgrade.
-        // Every other installed package remains a fixed constraint either way.
-        if exact_version.is_some() && id == &root {
+        // Explicit selections may be replaced together; every other installed mod stays fixed.
+        if requests.get(id).is_some_and(Option::is_some) {
             continue;
         }
         if manifest.id() != id {
@@ -93,37 +119,39 @@ pub fn resolve_install_plan(
     }
     apply_active_requirements(&mut state);
 
-    if !state.selected.contains_key(&root) {
-        let root_versions = context.index.mods.get(&root).ok_or_else(|| {
-            CoreError::new(
-                ErrorKind::MissingMod,
-                format!("mod {root} is absent from the index"),
-            )
-        })?;
-        if let Some(version) = exact_version {
-            if !root_versions.iter().any(|entry| &entry.version == version) {
+    for (id, exact_version) in requests {
+        if !state.selected.contains_key(id) {
+            let versions = context.index.mods.get(id).ok_or_else(|| {
+                CoreError::new(
+                    ErrorKind::MissingMod,
+                    format!("mod {id} is absent from the index"),
+                )
+            })?;
+            if let Some(version) = exact_version {
+                if !versions.iter().any(|entry| &entry.version == version) {
+                    return Err(CoreError::new(
+                        ErrorKind::MissingVersion,
+                        format!("{id} {version} is absent from the index"),
+                    ));
+                }
+            } else if !versions.iter().any(|entry| entry.version.is_stable()) {
                 return Err(CoreError::new(
                     ErrorKind::MissingVersion,
-                    format!("{root} {version} is absent from the index"),
+                    format!("{id} has no stable version"),
                 ));
             }
-        } else if !root_versions.iter().any(|entry| entry.version.is_stable()) {
-            return Err(CoreError::new(
-                ErrorKind::MissingVersion,
-                format!("{root} has no stable version"),
-            ));
         }
+        let range = match exact_version {
+            Some(version) => format!("={version}").parse()?,
+            None => "*".parse()?,
+        };
+        state
+            .requirements
+            .entry(id.clone())
+            .or_default()
+            .push(range);
     }
-    let initial_requirement = match exact_version {
-        Some(version) => format!("={version}").parse()?,
-        None => "*".parse()?,
-    };
-    state
-        .requirements
-        .entry(root.clone())
-        .or_default()
-        .push(initial_requirement);
-    let resolved = search(context, state, &root, exact_version.is_some())?;
+    let resolved = search(context, state, requests)?;
     validate_plan_paths(&resolved.selected)?;
     let installed_ids = resolved.installed_ids;
     let installs = resolved
@@ -139,17 +167,12 @@ pub fn resolve_install_plan(
     Ok(InstallationPlan { root, installs })
 }
 
-/// Recompute active edges after every insertion. Capturing both directions is
-/// essential for mutual optional dependencies: an older selection's optional
-/// edge becomes active as soon as its target gets selected later.
+/// Add only outgoing edges explicitly declared by the selected manifests.
 fn apply_active_requirements(state: &mut SearchState) {
     let active: Vec<_> = state
         .selected
         .values()
         .flat_map(|manifest| manifest.dependencies.iter())
-        .filter(|dependency| {
-            !dependency.optional || state.selected.contains_key(&dependency.mod_id)
-        })
         .map(|dependency| (dependency.mod_id.clone(), dependency.version.clone()))
         .collect();
     for (id, range) in active {
@@ -203,8 +226,7 @@ fn validate_plan_paths(selected: &BTreeMap<ModId, ModManifest>) -> Result<()> {
 fn search(
     context: &ResolverContext<'_>,
     state: SearchState,
-    root: &ModId,
-    exact_root: bool,
+    requests: &BTreeMap<ModId, Option<PackageVersion>>,
 ) -> Result<SearchState> {
     // Existing assignments must satisfy every newly added constraint.
     for (id, requirements) in &state.requirements {
@@ -248,7 +270,7 @@ fn search(
         })
         // Stable releases sort after prereleases naturally; reverse ordering
         // gives newest-first deterministic backtracking.
-        .filter(|entry| id != *root || exact_root || entry.version.is_stable())
+        .filter(|entry| !matches!(requests.get(&id), Some(None)) || entry.version.is_stable())
         .collect();
     candidates.sort_by(|a, b| b.version.cmp(&a.version));
     if candidates.is_empty() {
@@ -300,7 +322,7 @@ fn search(
         let mut branch = state.clone();
         branch.selected.insert(id.clone(), manifest.clone());
         apply_active_requirements(&mut branch);
-        match search(context, branch, root, exact_root) {
+        match search(context, branch, requests) {
             Ok(success) => return Ok(success),
             Err(error) => last_error = Some(error),
         }
@@ -362,7 +384,6 @@ fn detect_cycle_with(
                 manifest
                     .dependencies
                     .iter()
-                    .filter(|dep| !dep.optional)
                     .map(|dep| dep.mod_id.clone())
                     .collect(),
             )
@@ -373,7 +394,6 @@ fn detect_cycle_with(
         candidate
             .dependencies
             .iter()
-            .filter(|dep| !dep.optional)
             .map(|dep| dep.mod_id.clone())
             .collect(),
     );
@@ -487,13 +507,9 @@ mod tests {
     }
 
     #[test]
-    fn chooses_latest_stable_in_range_and_ignores_missing_optional() {
+    fn chooses_latest_stable_in_range() {
         let (index, map) = context(vec![
-            manifest(
-                "root",
-                "1.0.0",
-                vec![dep("library", "^1.0", false), dep("absent", "*", true)],
-            ),
+            manifest("root", "1.0.0", vec![dep("library", "^1.0", false)]),
             manifest("library", "1.1.0", vec![]),
             manifest("library", "1.2.0", vec![]),
             manifest("library", "2.0.0-beta.1", vec![]),
@@ -575,50 +591,66 @@ mod tests {
         );
     }
     #[test]
-    fn optional_range_backtracks_when_target_selected_by_another_path() {
+    fn dependencies_are_directed_and_optional_declarations_are_rejected() {
         let (index, map) = context(vec![
-            manifest(
-                "root",
-                "1.0.0",
-                vec![dep("a", "*", false), dep("b", "=1.0.0", false)],
-            ),
-            manifest("a", "2.0.0", vec![]),
-            manifest("a", "1.0.0", vec![]),
-            manifest("b", "1.0.0", vec![dep("a", "<2", true)]),
+            manifest("a", "1.0.0", vec![dep("b", "*", false)]),
+            manifest("b", "1.0.0", vec![]),
         ]);
-        let plan = resolve_install_plan(&ResolverContext::new(&index, &map), "root", None).unwrap();
+        let resolver = ResolverContext::new(&index, &map);
         assert_eq!(
-            plan.installs
-                .iter()
-                .find(|p| p.manifest.id().as_str() == "a")
+            resolve_install_plan(&resolver, "a", None)
                 .unwrap()
-                .version
-                .to_string(),
-            "1.0.0"
+                .installs
+                .len(),
+            2
         );
+        let dependency_only = resolve_install_plan(&resolver, "b", None).unwrap();
+        assert_eq!(dependency_only.installs.len(), 1);
+        assert_eq!(dependency_only.installs[0].manifest.id().as_str(), "b");
+        let invalid = manifest("legacy", "1.0.0", vec![dep("b", "*", true)]);
+        assert_eq!(
+            invalid.validate().unwrap_err().kind(),
+            ErrorKind::InvalidDependency
+        );
+        let valid = dep("b", "*", false);
+        assert!(serde_json::to_value(&valid)
+            .unwrap()
+            .get("optional")
+            .is_none());
+        let legacy: ModDependency =
+            serde_json::from_str(r#"{"mod_id":"b","version":"*","optional":false}"#).unwrap();
+        legacy.validate().unwrap();
     }
 
     #[test]
-    fn mutual_optional_ranges_apply_in_both_directions() {
+    fn batch_updates_dependent_and_dependency_together_and_rejects_conflicting_selections() {
+        let a1 = manifest("a", "1.0.0", vec![dep("b", "^1", false)]);
+        let b1 = manifest("b", "1.0.0", vec![]);
         let (index, map) = context(vec![
-            manifest(
-                "root",
-                "1.0.0",
-                vec![dep("a", "*", false), dep("b", "=1.0.0", false)],
-            ),
-            manifest("a", "2.0.0", vec![dep("b", "<2", true)]),
-            manifest("a", "1.0.0", vec![]),
-            manifest("b", "1.0.0", vec![dep("a", "<2", true)]),
+            a1.clone(),
+            b1.clone(),
+            manifest("a", "2.0.0", vec![dep("b", "^2", false)]),
+            manifest("b", "2.0.0", vec![]),
         ]);
-        let plan = resolve_install_plan(&ResolverContext::new(&index, &map), "root", None).unwrap();
+        let resolver = ResolverContext::new(&index, &map).with_installed([a1, b1]);
+        let mut requests = [
+            ("a".parse().unwrap(), "2.0.0".parse().unwrap()),
+            ("b".parse().unwrap(), "2.0.0".parse().unwrap()),
+        ]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        let plan = resolve_install_plans(&resolver, &requests).unwrap();
+        assert_eq!(plan.installs.len(), 2);
+        assert!(plan
+            .installs
+            .iter()
+            .all(|install| !install.already_installed && install.version.to_string() == "2.0.0"));
+        requests.insert("b".parse().unwrap(), "1.0.0".parse().unwrap());
         assert_eq!(
-            plan.installs
-                .iter()
-                .find(|p| p.manifest.id().as_str() == "a")
-                .unwrap()
-                .version
-                .to_string(),
-            "1.0.0"
+            resolve_install_plans(&resolver, &requests)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ResolutionImpossible
         );
     }
 
@@ -650,10 +682,10 @@ mod tests {
     }
 
     #[test]
-    fn installed_optional_range_is_enforced_not_upgraded() {
+    fn installed_dependency_range_is_enforced_not_upgraded() {
         let installed = manifest("library", "1.0.0", vec![]);
         let (index, map) = context(vec![
-            manifest("root", "1.0.0", vec![dep("library", ">=2", true)]),
+            manifest("root", "1.0.0", vec![dep("library", ">=2", false)]),
             installed.clone(),
             manifest("library", "2.0.0", vec![]),
         ]);
